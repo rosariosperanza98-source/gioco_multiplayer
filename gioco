@@ -1,0 +1,1108 @@
+import pygame
+import sys
+import random
+import json
+import socket
+import threading
+import os
+
+pygame.init()
+
+# -----------------------------
+# COSTANTI DI GIOCO
+# -----------------------------
+WIDTH, HEIGHT = 800, 600
+FPS = 60
+
+screen = pygame.display.set_mode((WIDTH, HEIGHT))
+pygame.display.set_caption("Fantasy Dungeon LAN")
+
+clock = pygame.time.Clock()
+
+FONT = pygame.font.SysFont("consolas", 20)
+BIG_FONT = pygame.font.SysFont("consolas", 32)
+
+# -----------------------------
+# COLORI
+# -----------------------------
+WHITE = (255, 255, 255)
+BLACK = (0, 0, 0)
+GRAY = (120, 120, 120)
+DARK_GRAY = (40, 40, 40)
+GREEN = (0, 255, 0)
+RED = (255, 0, 0)
+BLUE = (0, 128, 255)
+PURPLE = (180, 0, 255)
+YELLOW = (255, 255, 0)
+BROWN = (139, 69, 19)
+GOLD = (255, 215, 0)
+
+SAVE_FILE = "savegame.json"
+
+# -----------------------------
+# RETE (MULTIPLAYER)
+# -----------------------------
+SERVER_IP = "127.0.0.1"
+SERVER_PORT = 5000
+
+net_socket = None
+other_player_state = {"x": 0, "y": 0, "hp": 0}
+
+
+def net_connect():
+    global net_socket
+    try:
+        net_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        net_socket.connect((SERVER_IP, SERVER_PORT))
+    except:
+        net_socket = None
+
+
+def send(data):
+    if not net_socket:
+        return
+    try:
+        net_socket.send(json.dumps(data).encode("utf-8"))
+    except:
+        pass
+
+
+def net_receive_loop():
+    global other_player_state
+    while True:
+        try:
+            data = net_socket.recv(1024)
+            if not data:
+                continue
+            msg = json.loads(data.decode("utf-8"))
+
+            if msg["type"] == "state":
+                other_player_state = msg
+        except:
+            break
+
+
+def send_state(player):
+    send({
+        "type": "state",
+        "x": player.rect.x,
+        "y": player.rect.y,
+        "hp": player.hp
+    })
+    # -----------------------------
+# RAZZE, CLASSI, RARITÀ
+# -----------------------------
+RACES = {
+    "Umano": {"hp": 0, "speed": 0},
+    "Elfo": {"hp": -2, "speed": 1},
+    "Nano": {"hp": 5, "speed": -1},
+    "Tiefling": {"hp": 0, "speed": 0},
+    "Orco": {"hp": 8, "speed": -1},
+    "Draconide": {"hp": 4, "speed": 0},
+    "Halfling": {"hp": -1, "speed": 1},
+}
+
+CLASSES = {
+    "Guerriero": {"atk": 3, "magic": False},
+    "Mago": {"atk": 1, "magic": True},
+    "Ladro": {"atk": 2, "magic": False},
+    "Chierico": {"atk": 2, "magic": True},
+    "Ranger": {"atk": 2, "magic": False},
+    "Barbaro": {"atk": 4, "magic": False},
+    "Paladino": {"atk": 3, "magic": True},
+    "Stregone": {"atk": 1, "magic": True},
+}
+
+RARITIES = {
+    "Comune":      {"color": WHITE,  "bonus": 0, "chance": 60},
+    "Non Comune":  {"color": GREEN,  "bonus": 1, "chance": 25},
+    "Raro":        {"color": BLUE,   "bonus": 2, "chance": 10},
+    "Epico":       {"color": PURPLE, "bonus": 3, "chance": 4},
+    "Leggendario": {"color": GOLD,   "bonus": 5, "chance": 1},
+}
+
+# -----------------------------
+# CLASSE PLAYER
+# -----------------------------
+class Player:
+    def __init__(self, name, race, char_class, color):
+        self.name = name
+        self.race = race
+        self.char_class = char_class
+
+        self.level = 1
+        self.xp = 0
+        self.xp_to_next = 100
+
+        self.max_hp = 20 + RACES[race]["hp"]
+        self.hp = self.max_hp
+
+        self.speed = 4 + RACES[race]["speed"]
+        self.base_attack = 3 + CLASSES[char_class]["atk"]
+        self.attack = self.base_attack
+
+        self.has_magic = CLASSES[char_class]["magic"]
+        self.max_mana = 20 if self.has_magic else 0
+        self.mana = self.max_mana
+
+        self.rect = pygame.Rect(100, 100, 32, 32)
+        self.color = color
+
+        self.inventory = []
+        self.armor_bonus = 0
+
+        self.weapon = None
+        self.armor = None
+
+    def move(self, dx, dy, walls):
+        if dx != 0:
+            self.rect.x += dx * self.speed
+            for wall in walls:
+                if self.rect.colliderect(wall):
+                    if dx > 0:
+                        self.rect.right = wall.left
+                    else:
+                        self.rect.left = wall.right
+
+        if dy != 0:
+            self.rect.y += dy * self.speed
+            for wall in walls:
+                if self.rect.colliderect(wall):
+                    if dy > 0:
+                        self.rect.bottom = wall.top
+                    else:
+                        self.rect.top = wall.bottom
+
+    def add_xp(self, amount):
+        self.xp += amount
+        while self.xp >= self.xp_to_next:
+            self.level += 1
+            self.xp -= self.xp_to_next
+            self.xp_to_next = int(self.xp_to_next * 1.5)
+            self.max_hp += 5
+            self.hp = self.max_hp
+            if self.has_magic:
+                self.max_mana += 5
+                self.mana = self.max_mana
+
+    def take_damage(self, dmg):
+        dmg = max(0, dmg - self.armor_bonus)
+        self.hp -= dmg
+        return dmg
+
+    def equip_item(self, item):
+        if item["type"] == "weapon":
+            self.weapon = item
+            self.attack = self.base_attack + item["bonus"]
+        elif item["type"] == "armor":
+            self.armor = item
+            self.armor_bonus = item["bonus"]
+            self.max_hp = 20 + RACES[self.race]["hp"] + (self.armor_bonus * 3)
+            if self.hp > self.max_hp:
+                self.hp = self.max_hp
+                # -----------------------------
+# NEMICI, NPC, STANZE
+# -----------------------------
+class Enemy:
+    def __init__(self, name, hp, atk, boss=False):
+        self.name = name
+        self.hp = hp
+        self.atk = atk
+        self.rect = pygame.Rect(500, 300, 32, 32)
+        self.color = RED if not boss else PURPLE
+        self.boss = boss
+
+    def attack_player(self):
+        return random.randint(1, self.atk)
+
+
+class NPC:
+    def __init__(self, name, text, x, y):
+        self.name = name
+        self.text = text
+        self.rect = pygame.Rect(x, y, 32, 32)
+        self.color = BROWN
+
+
+class Room:
+    def __init__(self, name, walls, doors, puzzle_spots, enemies, npcs, loot_spots):
+        self.name = name
+        self.walls = walls
+        self.doors = doors
+        self.puzzle_spots = puzzle_spots
+        self.enemies = enemies
+        self.npcs = npcs
+        self.loot_spots = loot_spots
+
+
+# -----------------------------
+# GENERAZIONE OGGETTI
+# -----------------------------
+def generate_item(base_type):
+    roll = random.randint(1, 100)
+    cumulative = 0
+    rarity_chosen = "Comune"
+
+    for rarity, data in RARITIES.items():
+        cumulative += data["chance"]
+        if roll <= cumulative:
+            rarity_chosen = rarity
+            break
+
+    if base_type == "weapon":
+        base_name = random.choice(["Spada", "Ascia", "Pugnale", "Mazza"])
+    else:
+        base_name = random.choice(["Armatura", "Scudo", "Corazza"])
+
+    data = RARITIES[rarity_chosen]
+
+    return {
+        "name": f"{base_name} {rarity_chosen}",
+        "rarity": rarity_chosen,
+        "color": data["color"],
+        "bonus": data["bonus"],
+        "type": base_type,
+    }
+
+
+# -----------------------------
+# GENERAZIONE STANZE
+# -----------------------------
+ROOM_THEMES = [
+    "Caverna Oscura",
+    "Cripta Antica",
+    "Sala delle Rune",
+    "Corridoio di Ossa",
+    "Biblioteca Maledetta",
+    "Tana dei Ragni",
+    "Santuario Profanato",
+    "Forgia Abbandonata",
+    "Giardino Corrotto",
+    "Sala del Trono in Rovina",
+]
+
+NPC_LINES = [
+    "Non tutti quelli che vagano sono perduti...",
+    "Dicono che il Signore Oscuro tema solo la luce.",
+    "Ho visto eroi cadere qui. Non fare il loro errore.",
+    "Le rune sulle pareti... non sono solo decorazioni.",
+    "Se trovi un oggetto dorato, tienilo stretto.",
+]
+
+
+def base_walls():
+    return [
+        pygame.Rect(50, 50, 700, 20),
+        pygame.Rect(50, 530, 700, 20),
+        pygame.Rect(50, 70, 20, 460),
+        pygame.Rect(730, 70, 20, 460),
+    ]
+
+
+def create_rooms(num_rooms=50):
+    rooms = []
+
+    for i in range(num_rooms):
+        walls = base_walls()
+        doors = []
+        puzzle_spots = []
+        enemies = []
+        npcs = []
+        loot_spots = []
+
+        theme = random.choice(ROOM_THEMES)
+        name = f"{theme} #{i+1}"
+
+        if i > 0:
+            doors.append(pygame.Rect(360, 500, 80, 30))
+        if i < num_rooms - 1:
+            doors.append(pygame.Rect(360, 70, 80, 30))
+
+        for _ in range(random.randint(0, 2)):
+            x = random.randint(120, 650)
+            y = random.randint(120, 450)
+            puzzle_spots.append(pygame.Rect(x, y, 40, 40))
+
+        if i == num_rooms - 1:
+            enemies.append(Enemy("Signore Oscuro", 80, 12, boss=True))
+        else:
+            for _ in range(random.randint(0, 3)):
+                hp = random.randint(10, 30)
+                atk = random.randint(3, 8)
+                name_enemy = random.choice(["Goblin", "Scheletro", "Ratto Gigante", "Cultista", "Spettro"])
+                e = Enemy(name_enemy, hp, atk)
+                e.rect.x = random.randint(150, 650)
+                e.rect.y = random.randint(150, 450)
+                enemies.append(e)
+
+        for _ in range(random.randint(0, 2)):
+            x = random.randint(120, 650)
+            y = random.randint(120, 450)
+            text = random.choice(NPC_LINES)
+            name_npc = random.choice(["Viandante", "Prigioniero", "Saggio", "Mercante", "Pellegrino"])
+            npcs.append(NPC(name_npc, text, x, y))
+
+        for _ in range(random.randint(0, 2)):
+            x = random.randint(120, 650)
+            y = random.randint(120, 450)
+            rect = pygame.Rect(x, y, 24, 24)
+            base_type = random.choice(["weapon", "armor"])
+            item = generate_item(base_type)
+            loot_spots.append((rect, item, False))
+
+        rooms.append(Room(name, walls, doors, puzzle_spots, enemies, npcs, loot_spots))
+
+    if rooms:
+        rooms[0].name = "Ingresso del Dungeon"
+
+    return rooms
+# -----------------------------
+# COMBATTIMENTO
+# -----------------------------
+def combat(player, enemy):
+    message = ""
+    while True:
+        clock.tick(FPS)
+        screen.fill(BLACK)
+
+        title = BIG_FONT.render(f"Combatti contro {enemy.name}", True, RED)
+        screen.blit(title, (WIDTH // 2 - title.get_width() // 2, 40))
+
+        p_stats = FONT.render(
+            f"{player.name} HP: {player.hp}/{player.max_hp}  Mana: {player.mana}/{player.max_mana}",
+            True, WHITE
+        )
+        e_stats = FONT.render(f"{enemy.name} HP: {enemy.hp}", True, WHITE)
+        screen.blit(p_stats, (80, 150))
+        screen.blit(e_stats, (80, 180))
+
+        info = FONT.render("A: Attacco  |  M: Magia  |  H: Fuga", True, YELLOW)
+        screen.blit(info, (80, 230))
+
+        if message:
+            msg_surf = FONT.render(message, True, GREEN)
+            screen.blit(msg_surf, (80, 270))
+
+        pygame.display.flip()
+
+        if player.hp <= 0:
+            return "perso"
+        if enemy.hp <= 0:
+            player.add_xp(100 if enemy.boss else 50)
+            return "vinto"
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit(); sys.exit()
+
+            if event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_a:
+                    dmg = random.randint(1, player.attack)
+                    enemy.hp -= dmg
+                    message = f"Hai colpito {enemy.name} per {dmg} danni!"
+                    if enemy.hp > 0:
+                        edmg = enemy.attack_player()
+                        taken = player.take_damage(edmg)
+                        message += f"  {enemy.name} ti colpisce per {taken}."
+
+                elif event.key == pygame.K_m and player.has_magic:
+                    if player.mana >= 5:
+                        player.mana -= 5
+                        dmg = random.randint(5, 12)
+                        enemy.hp -= dmg
+                        message = f"Lanci una magia e infliggi {dmg} danni!"
+                        if enemy.hp > 0:
+                            edmg = enemy.attack_player()
+                            taken = player.take_damage(edmg)
+                            message += f"  {enemy.name} ti colpisce per {taken}."
+                    else:
+                        message = "Mana insufficiente!"
+
+                elif event.key == pygame.K_h:
+                    if random.random() < 0.5:
+                        return "fuggito"
+                    else:
+                        edmg = enemy.attack_player()
+                        taken = player.take_damage(edmg)
+                        message = f"Non riesci a fuggire! Subisci {taken} danni."
+
+
+# -----------------------------
+# CREAZIONE PERSONAGGIO
+# -----------------------------
+def character_creation(default_color):
+    name = ""
+    race_list = list(RACES.keys())
+    class_list = list(CLASSES.keys())
+    race_index = 0
+    class_index = 0
+    step = "name"
+
+    while True:
+        clock.tick(FPS)
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit(); sys.exit()
+
+            if event.type == pygame.KEYDOWN:
+
+                # INSERIMENTO NOME
+                if step == "name":
+                    if event.key == pygame.K_RETURN:
+                        if name.strip() == "":
+                            name = "Eroe"
+                        step = "race"
+                    elif event.key == pygame.K_BACKSPACE:
+                        name = name[:-1]
+                    else:
+                        if len(name) < 16 and event.unicode.isprintable():
+                            name += event.unicode
+
+                # SCELTA RAZZA
+                elif step == "race":
+                    if event.key in (pygame.K_w, pygame.K_UP):
+                        race_index = (race_index - 1) % len(race_list)
+                    elif event.key in (pygame.K_s, pygame.K_DOWN):
+                        race_index = (race_index + 1) % len(race_list)
+                    elif event.key == pygame.K_RETURN:
+                        step = "class"
+
+                # SCELTA CLASSE
+                elif step == "class":
+                    if event.key in (pygame.K_w, pygame.K_UP):
+                        class_index = (class_index - 1) % len(class_list)
+                    elif event.key in (pygame.K_s, pygame.K_DOWN):
+                        class_index = (class_index + 1) % len(class_list)
+                    elif event.key == pygame.K_RETURN:
+                        return Player(name, race_list[race_index], class_list[class_index], default_color)
+
+        # -----------------------------
+        # DISEGNO SCHERMATA CREAZIONE
+        # -----------------------------
+        screen.fill(BLACK)
+        title = BIG_FONT.render("Creazione Personaggio", True, YELLOW)
+        screen.blit(title, (WIDTH // 2 - title.get_width() // 2, 20))
+
+        if step == "name":
+            label = FONT.render("Inserisci nome e premi INVIO:", True, WHITE)
+            screen.blit(label, (80, 150))
+            name_surf = BIG_FONT.render(name + "|", True, GREEN)
+            screen.blit(name_surf, (80, 190))
+
+        elif step == "race":
+            label = FONT.render("Scegli la razza (W/S, INVIO):", True, WHITE)
+            screen.blit(label, (80, 80))
+            for i, r in enumerate(race_list):
+                color = GREEN if i == race_index else WHITE
+                screen.blit(FONT.render(f"{'> ' if i == race_index else '  '}{r}", True, color),
+                            (100, 120 + i * 25))
+
+        elif step == "class":
+            label = FONT.render("Scegli la classe (W/S, INVIO):", True, WHITE)
+            screen.blit(label, (80, 80))
+            for i, c in enumerate(class_list):
+                color = GREEN if i == class_index else WHITE
+                screen.blit(FONT.render(f"{'> ' if i == class_index else '  '}{c}", True, color),
+                            (100, 120 + i * 25))
+
+        pygame.display.flip()
+        # -----------------------------
+# HUD, INVENTARIO, MESSAGGI
+# -----------------------------
+def draw_hud(player, room, room_index, total_rooms, extra_text=""):
+    pygame.draw.rect(screen, DARK_GRAY, (0, 0, WIDTH, 40))
+    text = f"{player.name} Lv {player.level} HP {player.hp}/{player.max_hp}"
+    text += f" XP {player.xp}/{player.xp_to_next}"
+    if player.has_magic:
+        text += f" Mana {player.mana}/{player.max_mana}"
+    text += f" | Stanza {room_index+1}/{total_rooms}: {room.name}"
+    if extra_text:
+        text += " | " + extra_text
+    screen.blit(FONT.render(text, True, WHITE), (10, 10))
+
+
+def draw_room(room, player):
+    screen.fill((10, 10, 20))
+
+    for wall in room.walls:
+        pygame.draw.rect(screen, GRAY, wall)
+
+    for door in room.doors:
+        pygame.draw.rect(screen, YELLOW, door)
+
+    for p in room.puzzle_spots:
+        pygame.draw.rect(screen, PURPLE, p)
+
+    for enemy in room.enemies:
+        if enemy.hp > 0:
+            pygame.draw.rect(screen, enemy.color, enemy.rect)
+
+    for npc in room.npcs:
+        pygame.draw.rect(screen, npc.color, npc.rect)
+
+    for rect, item, taken in room.loot_spots:
+        if not taken:
+            pygame.draw.rect(screen, item["color"], rect)
+
+    pygame.draw.rect(screen, player.color, player.rect)
+
+
+def show_message_center(text, subtext="Premi un tasto per continuare"):
+    waiting = True
+    while waiting:
+        clock.tick(FPS)
+        screen.fill(BLACK)
+
+        t1 = BIG_FONT.render(text, True, WHITE)
+        screen.blit(t1, (WIDTH // 2 - t1.get_width() // 2, HEIGHT // 2 - 40))
+
+        if subtext:
+            t2 = FONT.render(subtext, True, GRAY)
+            screen.blit(t2, (WIDTH // 2 - t2.get_width() // 2, HEIGHT // 2 + 10))
+
+        pygame.display.flip()
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit(); sys.exit()
+            if event.type == pygame.KEYDOWN:
+                waiting = False
+
+
+def show_inventory(player):
+    index = 0
+    open_inv = True
+
+    while open_inv:
+        clock.tick(FPS)
+        screen.fill(BLACK)
+
+        title = BIG_FONT.render(f"Inventario di {player.name}", True, YELLOW)
+        screen.blit(title, (WIDTH // 2 - title.get_width() // 2, 40))
+
+        if not player.inventory:
+            screen.blit(FONT.render("(Vuoto)", True, WHITE), (100, 120))
+        else:
+            for i, item in enumerate(player.inventory):
+                color = item["color"]
+                prefix = "> " if i == index else "  "
+                stat = "ATK" if item["type"] == "weapon" else "ARM"
+                text = f"{prefix}{item['name']} (+{item['bonus']} {stat})"
+                screen.blit(FONT.render(text, True, color), (100, 120 + i * 25))
+
+        eq_text = "Arma: "
+        eq_text += player.weapon["name"] if player.weapon else "Nessuna"
+        screen.blit(FONT.render(eq_text, True, WHITE), (450, 150))
+
+        eq_text = "Armatura: "
+        eq_text += player.armor["name"] if player.armor else "Nessuna"
+        screen.blit(FONT.render(eq_text, True, WHITE), (450, 180))
+
+        info = FONT.render("W/S per muoverti, INVIO per equipaggiare, ESC per uscire", True, GRAY)
+        screen.blit(info, (100, HEIGHT - 60))
+
+        pygame.display.flip()
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit(); sys.exit()
+
+            if event.type == pygame.KEYDOWN:
+                if not player.inventory:
+                    open_inv = False
+                    break
+                if event.key in (pygame.K_w, pygame.K_UP):
+                    index = (index - 1) % len(player.inventory)
+                elif event.key in (pygame.K_s, pygame.K_DOWN):
+                    index = (index + 1) % len(player.inventory)
+                elif event.key == pygame.K_RETURN:
+                    player.equip_item(player.inventory[index])
+                elif event.key == pygame.K_ESCAPE:
+                    open_inv = False
+
+
+# -----------------------------
+# SALVATAGGIO / CARICAMENTO
+# -----------------------------
+def save_game(player, current_room_index):
+    data = {
+        "name": player.name,
+        "race": player.race,
+        "char_class": player.char_class,
+        "level": player.level,
+        "xp": player.xp,
+        "xp_to_next": player.xp_to_next,
+        "max_hp": player.max_hp,
+        "hp": player.hp,
+        "speed": player.speed,
+        "base_attack": player.base_attack,
+        "attack": player.attack,
+        "has_magic": player.has_magic,
+        "max_mana": player.max_mana,
+        "mana": player.mana,
+        "armor_bonus": player.armor_bonus,
+        "inventory": player.inventory,
+        "room_index": current_room_index,
+    }
+
+    with open(SAVE_FILE, "w") as f:
+        json.dump(data, f)
+
+
+def load_game():
+    if not os.path.exists(SAVE_FILE):
+        return None, None
+
+    with open(SAVE_FILE, "r") as f:
+        data = json.load(f)
+
+    p = Player(data["name"], data["race"], data["char_class"], BLUE)
+    p.level = data["level"]
+    p.xp = data["xp"]
+    p.xp_to_next = data["xp_to_next"]
+    p.max_hp = data["max_hp"]
+    p.hp = data["hp"]
+    p.speed = data["speed"]
+    p.base_attack = data["base_attack"]
+    p.attack = data["attack"]
+    p.has_magic = data["has_magic"]
+    p.max_mana = data["max_mana"]
+    p.mana = data["mana"]
+    p.armor_bonus = data["armor_bonus"]
+    p.inventory = data["inventory"]
+
+    return p, data["room_index"]
+# -----------------------------
+# MENU PRINCIPALE
+# -----------------------------
+def main_menu():
+    index = 0
+    options = ["Gioca Singolo", "Continua", "Multiplayer", "Esci"]
+
+    while True:
+        clock.tick(FPS)
+        screen.fill(BLACK)
+
+        title = BIG_FONT.render("Fantasy Dungeon", True, YELLOW)
+        screen.blit(title, (WIDTH // 2 - title.get_width() // 2, 80))
+
+        for i, opt in enumerate(options):
+            color = GREEN if i == index else WHITE
+            surf = FONT.render(opt, True, color)
+            screen.blit(surf, (WIDTH // 2 - surf.get_width() // 2, 200 + i * 40))
+
+        pygame.display.flip()
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit(); sys.exit()
+
+            if event.type == pygame.KEYDOWN:
+                if event.key in (pygame.K_w, pygame.K_UP):
+                    index = (index - 1) % len(options)
+                elif event.key in (pygame.K_s, pygame.K_DOWN):
+                    index = (index + 1) % len(options)
+                elif event.key == pygame.K_RETURN:
+                    if index == 0:
+                        return "single"
+                    elif index == 1:
+                        return "continue"
+                    elif index == 2:
+                        return "multi"
+                    elif index == 3:
+                        pygame.quit(); sys.exit()
+
+
+# -----------------------------
+# MENU MULTIPLAYER
+# -----------------------------
+def multiplayer_menu():
+    index = 0
+    options = ["Crea Stanza", "Entra in Stanza", "Indietro"]
+
+    while True:
+        clock.tick(FPS)
+        screen.fill(BLACK)
+
+        title = BIG_FONT.render("Multiplayer LAN", True, YELLOW)
+        screen.blit(title, (WIDTH // 2 - title.get_width() // 2, 80))
+
+        for i, opt in enumerate(options):
+            color = GREEN if i == index else WHITE
+            surf = FONT.render(opt, True, color)
+            screen.blit(surf, (WIDTH // 2 - surf.get_width() // 2, 200 + i * 40))
+
+        pygame.display.flip()
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit(); sys.exit()
+
+            if event.type == pygame.KEYDOWN:
+                if event.key in (pygame.K_w, pygame.K_UP):
+                    index = (index - 1) % len(options)
+                elif event.key in (pygame.K_s, pygame.K_DOWN):
+                    index = (index + 1) % len(options)
+                elif event.key == pygame.K_RETURN:
+                    if index == 0:
+                        return "create"
+                    elif index == 1:
+                        return "join"
+                    elif index == 2:
+                        return "back"
+
+
+# -----------------------------
+# CREA STANZA LAN
+# -----------------------------
+def create_room():
+    net_connect()
+    if not net_socket:
+        return None
+
+    send({"type": "create_room"})
+
+    try:
+        data = net_socket.recv(1024)
+        msg = json.loads(data.decode("utf-8"))
+
+        if msg["type"] == "room_created":
+            code = msg["room"]
+            threading.Thread(target=net_receive_loop, daemon=True).start()
+            return code
+
+    except:
+        pass
+
+    return None
+
+
+# -----------------------------
+# ENTRA IN STANZA LAN
+# -----------------------------
+def join_room():
+    code = ""
+    entering = True
+
+    while entering:
+        clock.tick(FPS)
+        screen.fill(BLACK)
+
+        label = FONT.render("Inserisci codice stanza:", True, WHITE)
+        screen.blit(label, (80, 150))
+
+        code_surf = BIG_FONT.render(code + "|", True, GREEN)
+        screen.blit(code_surf, (80, 190))
+
+        info = FONT.render("INVIO per confermare, ESC per annullare", True, GRAY)
+        screen.blit(info, (80, 260))
+
+        pygame.display.flip()
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit(); sys.exit()
+
+            if event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_RETURN:
+                    net_connect()
+                    if not net_socket:
+                        return None
+
+                    send({"type": "join_room", "room": code})
+
+                    try:
+                        data = net_socket.recv(1024)
+                        msg = json.loads(data.decode("utf-8"))
+
+                        if msg["type"] == "joined":
+                            threading.Thread(target=net_receive_loop, daemon=True).start()
+                            return code
+                    except:
+                        return None
+
+                elif event.key == pygame.K_ESCAPE:
+                    return None
+
+                elif event.key == pygame.K_BACKSPACE:
+                    code = code[:-1]
+
+                else:
+                    if len(code) < 6 and event.unicode.isalnum():
+                        code += event.unicode
+                        # -----------------------------
+# DISEGNA L'ALTRO GIOCATORE (MULTI)
+# -----------------------------
+def draw_other_player():
+    if other_player_state["hp"] > 0:
+        rect = pygame.Rect(other_player_state["x"], other_player_state["y"], 32, 32)
+        pygame.draw.rect(screen, GREEN, rect)
+
+
+# -----------------------------
+# LOOP DI GIOCO SINGOLO
+# -----------------------------
+def game_loop_single(player, rooms, start_room_index=0):
+    room_index = start_room_index
+    current_room = rooms[room_index]
+    player.rect.center = (WIDTH // 2, HEIGHT // 2)
+
+    dialog_message = ""
+    dialog_timer = 0
+    puzzle_message = ""
+    puzzle_timer = 0
+
+    while True:
+        dt = clock.tick(FPS)
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit(); sys.exit()
+
+        keys = pygame.key.get_pressed()
+        dx = dy = 0
+
+        if keys[pygame.K_w]: dy = -1
+        if keys[pygame.K_s]: dy = 1
+        if keys[pygame.K_a]: dx = -1
+        if keys[pygame.K_d]: dx = 1
+
+        player.move(dx, dy, current_room.walls)
+
+        if keys[pygame.K_f]:
+            show_inventory(player)
+
+        # COMBATTIMENTO
+        for enemy in current_room.enemies:
+            if enemy.hp > 0 and player.rect.colliderect(enemy.rect):
+                result = combat(player, enemy)
+                if result == "perso":
+                    show_message_center("Sei morto...", "Premi un tasto per uscire")
+                    pygame.quit(); sys.exit()
+                elif result == "vinto" and enemy.boss:
+                    show_message_center("Hai sconfitto il Signore Oscuro!", "Fine del dungeon")
+                    pygame.quit(); sys.exit()
+
+        # INTERAZIONI (E)
+        if keys[pygame.K_e]:
+
+            # NPC
+            for npc in current_room.npcs:
+                if player.rect.colliderect(npc.rect):
+                    dialog_message = npc.text
+                    dialog_timer = 3000
+
+            # PUZZLE
+            for p in current_room.puzzle_spots:
+                if player.rect.colliderect(p):
+                    puzzle_message = "Hai risolto un antico enigma! (+50 XP)"
+                    puzzle_timer = 2000
+                    player.add_xp(50)
+
+            # LOOT
+            for i, (rect, item, taken) in enumerate(current_room.loot_spots):
+                if not taken and player.rect.colliderect(rect):
+                    current_room.loot_spots[i] = (rect, item, True)
+                    player.inventory.append(item)
+                    player.equip_item(item)
+                    dialog_message = f"Hai raccolto: {item['name']} (+{item['bonus']})"
+                    dialog_timer = 2000
+
+        # CAMBIO STANZA
+        for door in current_room.doors:
+            if player.rect.colliderect(door):
+                if door.y < HEIGHT // 2 and room_index < len(rooms) - 1:
+                    room_index += 1
+                elif door.y > HEIGHT // 2 and room_index > 0:
+                    room_index -= 1
+
+                current_room = rooms[room_index]
+                player.rect.center = (WIDTH // 2, HEIGHT // 2)
+                break
+
+        # DISEGNO
+        draw_room(current_room, player)
+        draw_hud(player, current_room, room_index, len(rooms))
+
+        # MESSAGGI
+        if dialog_timer > 0:
+            dialog_timer -= dt
+            surf = FONT.render(dialog_message, True, WHITE)
+            screen.blit(surf, (50, HEIGHT - 60))
+
+        if puzzle_timer > 0:
+            puzzle_timer -= dt
+            surf = FONT.render(puzzle_message, True, WHITE)
+            screen.blit(surf, (50, HEIGHT - 40))
+
+        pygame.display.flip()
+
+
+# -----------------------------
+# LOOP DI GIOCO MULTIPLAYER
+# -----------------------------
+def game_loop_multi(player, rooms, room_code, is_host):
+    room_index = 0
+    current_room = rooms[room_index]
+    player.rect.center = (WIDTH // 2, HEIGHT // 2)
+
+    dialog_message = ""
+    dialog_timer = 0
+    puzzle_message = ""
+    puzzle_timer = 0
+
+    extra_text = f"Stanza LAN: {room_code}"
+
+    while True:
+        dt = clock.tick(FPS)
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit(); sys.exit()
+
+        keys = pygame.key.get_pressed()
+        dx = dy = 0
+
+        if keys[pygame.K_w]: dy = -1
+        if keys[pygame.K_s]: dy = 1
+        if keys[pygame.K_a]: dx = -1
+        if keys[pygame.K_d]: dx = 1
+
+        player.move(dx, dy, current_room.walls)
+
+        if keys[pygame.K_f]:
+            show_inventory(player)
+
+        # COMBATTIMENTO
+        for enemy in current_room.enemies:
+            if enemy.hp > 0 and player.rect.colliderect(enemy.rect):
+                result = combat(player, enemy)
+                if result == "perso":
+                    show_message_center("Sei morto...", "Premi un tasto per uscire")
+                    pygame.quit(); sys.exit()
+                elif result == "vinto" and enemy.boss:
+                    show_message_center("Avete sconfitto il Signore Oscuro!", "Fine del dungeon")
+                    pygame.quit(); sys.exit()
+
+        # INTERAZIONI
+        if keys[pygame.K_e]:
+
+            # NPC
+            for npc in current_room.npcs:
+                if player.rect.colliderect(npc.rect):
+                    dialog_message = npc.text
+                    dialog_timer = 3000
+
+            # PUZZLE
+            for p in current_room.puzzle_spots:
+                if player.rect.colliderect(p):
+                    puzzle_message = "Hai risolto un antico enigma! (+50 XP)"
+                    puzzle_timer = 2000
+                    player.add_xp(50)
+
+            # LOOT
+            for i, (rect, item, taken) in enumerate(current_room.loot_spots):
+                if not taken and player.rect.colliderect(rect):
+                    current_room.loot_spots[i] = (rect, item, True)
+                    player.inventory.append(item)
+                    player.equip_item(item)
+                    dialog_message = f"Hai raccolto: {item['name']} (+{item['bonus']})"
+                    dialog_timer = 2000
+
+        # CAMBIO STANZA
+        for door in current_room.doors:
+            if player.rect.colliderect(door):
+                if door.y < HEIGHT // 2 and room_index < len(rooms) - 1:
+                    room_index += 1
+                elif door.y > HEIGHT // 2 and room_index > 0:
+                    room_index -= 1
+
+                current_room = rooms[room_index]
+                player.rect.center = (WIDTH // 2, HEIGHT // 2)
+                break
+
+        # DISEGNO
+        draw_room(current_room, player)
+        draw_other_player()
+        draw_hud(player, current_room, room_index, len(rooms), extra_text=extra_text)
+
+        # MESSAGGI
+        if dialog_timer > 0:
+            dialog_timer -= dt
+            surf = FONT.render(dialog_message, True, WHITE)
+            screen.blit(surf, (50, HEIGHT - 60))
+
+        if puzzle_timer > 0:
+            puzzle_timer -= dt
+            surf = FONT.render(puzzle_message, True, WHITE)
+            screen.blit(surf, (50, HEIGHT - 40))
+
+        # INVIA STATO AL SERVER
+        send_state(player)
+
+        pygame.display.flip()
+        # -----------------------------
+# MAIN
+# -----------------------------
+def main():
+    rooms = create_rooms(50)
+
+    choice = main_menu()
+
+    # GIOCO SINGOLO
+    if choice == "single":
+        player = character_creation(BLUE)
+        game_loop_single(player, rooms)
+
+    # CONTINUA PARTITA
+    elif choice == "continue":
+        player, room_index = load_game()
+        if player is None:
+            player = character_creation(BLUE)
+            room_index = 0
+        game_loop_single(player, rooms, start_room_index=room_index)
+
+    # MULTIPLAYER
+    elif choice == "multi":
+        sub = multiplayer_menu()
+
+        # CREA STANZA
+        if sub == "create":
+            code = create_room()
+            if not code:
+                show_message_center("Errore creazione stanza o IP non valido")
+                return
+
+            player = character_creation(BLUE)
+            show_message_center(f"Codice stanza: {code}", "Dallo al tuo amico e premi un tasto")
+            game_loop_multi(player, rooms, code, is_host=True)
+
+        # ENTRA IN STANZA
+        elif sub == "join":
+            code = join_room()
+            if not code:
+                show_message_center("Errore o annullato")
+                return
+
+            player = character_creation(GREEN)
+            show_message_center(f"Sei entrato nella stanza: {code}", "Premi un tasto per iniziare")
+            game_loop_multi(player, rooms, code, is_host=False)
+
+        # TORNA INDIETRO
+        elif sub == "back":
+            return
+
+
+# -----------------------------
+# AVVIO DEL GIOCO
+# -----------------------------
+if __name__ == "__main__":
+    main()
+        
+
+        
+
+                
+    
+
